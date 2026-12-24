@@ -63,7 +63,7 @@ func (c *transactableConn) withRetries(
 
 	for i := 1; true; i++ {
 		if errors.As(err, &edbErr) && c.conn.soc.Closed() {
-			err = c.reconnect(ctx, true)
+			err = c.reconnect(ctx, true, dialRetry)
 			if err != nil {
 				goto Error
 			}
@@ -126,7 +126,7 @@ func abandonTx(conn *protocolConnection, err error) error {
 		return err
 	}
 
-	_ = conn.soc.Close()
+	_ = conn.soc.closeAs(CloseTxAbandoned)
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) {
 		return gelerrint.NewClientConnectionClosedError("", err)
@@ -152,7 +152,7 @@ func (c *transactableConn) Tx(
 	var edbErr gelerr.Error
 	for i := 1; true; i++ {
 		if errors.As(err, &edbErr) && c.conn.soc.Closed() {
-			err = c.reconnect(ctx, true)
+			err = c.reconnect(ctx, true, dialRetry)
 			if err != nil {
 				goto Error
 			}

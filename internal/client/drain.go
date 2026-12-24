@@ -134,6 +134,37 @@ type ConnectionStats struct {
 	// list was full (pool.go idleCapacity). Non-zero means a pool still
 	// breathes connections with its concurrency.
 	PoolTrims int64
+	// Connects counts connections that finished their handshake. Connects
+	// minus every close is the number open now (Open).
+	Connects int64
+	// Closes counts established connections by the place that closed them
+	// first, indexed by CloseReason. A failed dial is not a close.
+	Closes [NumCloseReasons]int64
+	// ReleaseErrTimeout, ReleaseErrClosed and ReleaseErrFailed count the
+	// pool slots Pool.Release emptied because its query returned a
+	// connection error, by the error's class. Most such connections are
+	// dead already: their close sits in Closes under what killed them.
+	ReleaseErrTimeout int64
+	ReleaseErrClosed  int64
+	ReleaseErrFailed  int64
+	// IdleExpiries counts pool slots emptied by the idle timer.
+	IdleExpiries int64
+	// DialsGrow, DialsInPlace and DialsRetry split Dials by who asked: the
+	// pool filling an empty slot, a pooled connection found dead by its
+	// next query, a retry after a connection error.
+	DialsGrow    int64
+	DialsInPlace int64
+	DialsRetry   int64
+}
+
+// Open is the number of established connections not closed yet: Connects
+// minus every close.
+func (s *ConnectionStats) Open() int64 {
+	open := s.Connects
+	for _, n := range s.Closes {
+		open -= n
+	}
+	return open
 }
 
 var (
@@ -144,15 +175,28 @@ var (
 	statPoolTrims     atomic.Int64
 )
 
-// Stats returns the process-wide connection counters.
+// Stats returns the process-wide connection counters. Each counter is read
+// on its own, so two that belong together can be one event apart.
 func Stats() ConnectionStats {
-	return ConnectionStats{
-		Drains:        statDrains.Load(),
-		DrainFailures: statDrainFailures.Load(),
-		Dials:         statDials.Load(),
-		DialFailures:  statDialFailures.Load(),
-		PoolTrims:     statPoolTrims.Load(),
+	s := ConnectionStats{
+		Drains:            statDrains.Load(),
+		DrainFailures:     statDrainFailures.Load(),
+		Dials:             statDials.Load(),
+		DialFailures:      statDialFailures.Load(),
+		PoolTrims:         statPoolTrims.Load(),
+		Connects:          statConnects.Load(),
+		ReleaseErrTimeout: statReleaseErrTimeout.Load(),
+		ReleaseErrClosed:  statReleaseErrClosed.Load(),
+		ReleaseErrFailed:  statReleaseErrFailed.Load(),
+		IdleExpiries:      statIdleExpiries.Load(),
+		DialsGrow:         statDialsBy[dialGrow].Load(),
+		DialsInPlace:      statDialsBy[dialInPlace].Load(),
+		DialsRetry:        statDialsBy[dialRetry].Load(),
 	}
+	for i := range s.Closes {
+		s.Closes[i] = statCloses[i].Load()
+	}
+	return s
 }
 
 // drainThenRelease consumes the rest of an interrupted command's reply in
@@ -224,7 +268,7 @@ func (c *protocolConnection) parkFailedDrain(r *buff.Reader, err error) {
 	if r.Err == nil {
 		r.Err = err
 	}
-	if e := c.soc.Close(); e != nil {
+	if e := c.soc.closeAs(CloseDrainProtocol); e != nil {
 		log.Println("error closing socket after a failed drain:", e)
 	}
 	c.readerChan <- r

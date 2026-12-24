@@ -23,8 +23,19 @@ import gelint "github.com/geldata/gel-go/internal/client"
 // drains that overran and closed their socket), and connections dialled
 // (and the dials that failed). Applications log them next to their own
 // pool metrics; a rising DialFailures with flat Dials means the server is
-// not accepting connections in time.
+// not accepting connections in time. Connects and Closes (by the place
+// that closed an established connection first) say where a pool loses its
+// connections, and Open how many are open now.
 type ConnectionStats = gelint.ConnectionStats
+
+// CloseReason names the place that closed an established connection first.
+// It indexes ConnectionStats.Closes, and its String is the name for a
+// metrics line.
+type CloseReason = gelint.CloseReason
+
+// CloseReasons lists every CloseReason in the order of
+// ConnectionStats.Closes.
+func CloseReasons() []CloseReason { return gelint.CloseReasons() }
 
 // Stats returns the process-wide connection counters.
 func Stats() ConnectionStats { return gelint.Stats() }

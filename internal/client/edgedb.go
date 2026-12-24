@@ -96,6 +96,7 @@ func connectWithTimeout(
 		return nil, err
 	}
 
+	socket.markEstablished()
 	return conn, conn.releaseReader(r)
 }
 
@@ -130,7 +131,7 @@ func (c *protocolConnection) acquireReader(
 		// ctx ended while the send waited (the channel was full), or
 		// both were ready and the select picked ctx. The hand-off state
 		// is not known from here, so retire the connection.
-		_ = c.soc.Close()
+		_ = c.soc.closeAs(CloseReaderSignal)
 		return nil, wrapNetError(ctx.Err())
 	}
 
@@ -149,7 +150,7 @@ func (c *protocolConnection) acquireReader(
 		// fails fast with ClientConnectionClosedError and the pool
 		// reconnects; the loop goroutine exits on the signal or on the
 		// closed socket.
-		_ = c.soc.Close()
+		_ = c.soc.closeAs(CloseReaderWait)
 		return nil, wrapNetError(ctx.Err())
 	}
 }
@@ -174,7 +175,7 @@ func (c *protocolConnection) releaseReader(r *buff.Reader) error {
 				if e := c.fallThrough(r); e != nil {
 					log.Println("fall through in background:", e)
 					r.Err = wrapAll(r.Err, e)
-					err := c.soc.Close()
+					err := c.soc.closeAs(CloseIdleLoop)
 					if err != nil {
 						log.Println("error closing socket:", err)
 					}
@@ -185,7 +186,7 @@ func (c *protocolConnection) releaseReader(r *buff.Reader) error {
 		}
 
 		if r.Err != nil {
-			err := c.soc.Close()
+			err := c.soc.closeAs(CloseIdleLoop)
 			if err != nil {
 				log.Println("error closing socket:", err)
 			}
@@ -198,12 +199,21 @@ func (c *protocolConnection) releaseReader(r *buff.Reader) error {
 
 // Close the db connection
 func (c *protocolConnection) close() error {
+	return c.closeAs(CloseOther)
+}
+
+// closeAs is close with the reason counted in Stats().Closes. The socket
+// gets the reason first, so whatever closes it on the way (the bounded
+// wait for the reader, a Terminate that cannot be written) counts under
+// why.
+func (c *protocolConnection) closeAs(why CloseReason) error {
 	if c.soc == nil {
 		return gelerr.NewInterfaceError(
 			"connection closed more than once",
 			nil,
 		)
 	}
+	c.soc.closingAs(why)
 
 	// Bounded: Pool.Release calls close() on the caller's goroutine, and
 	// the socket closes whether or not the reader ever comes back.

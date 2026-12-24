@@ -39,10 +39,11 @@ type reconnectingConn struct {
 
 // reconnect establishes a new connection with the server retrying the
 // connection on failure. Calling reconnect() on a closed connection is an
-// error.
+// error. why says who asked, for the split of Dials in Stats().
 func (c *reconnectingConn) reconnect(
 	ctx context.Context,
 	single bool,
+	why dialReason,
 ) error {
 	if c.isClosed {
 		return gelerrint.NewInterfaceError("Connection is closed", nil)
@@ -60,6 +61,7 @@ func (c *reconnectingConn) reconnect(
 			return err
 		}
 		statDials.Add(1)
+		statDialsBy[why].Add(1)
 		conn, err := connectWithTimeout(ctx, c.Cfg, c.cacheCollection)
 		c.dial.release(err)
 		if err == nil {
@@ -87,7 +89,7 @@ func (c *reconnectingConn) ensureConnection(ctx context.Context) error {
 		return nil
 	}
 
-	return c.reconnect(ctx, false)
+	return c.reconnect(ctx, false, dialInPlace)
 }
 
 func (c *reconnectingConn) ScriptFlow(ctx context.Context, q *query) error {
@@ -112,6 +114,11 @@ func (c *reconnectingConn) granularFlow(
 // Close closes the connection. Connections are not usable after they are
 // closed.
 func (c *reconnectingConn) Close() (err error) {
+	return c.closeAs(CloseOther)
+}
+
+// closeAs is Close with the reason counted in Stats().Closes.
+func (c *reconnectingConn) closeAs(why CloseReason) (err error) {
 	if c.isClosed {
 		return gelerrint.NewInterfaceError(
 			"connection released more than once",
@@ -121,7 +128,7 @@ func (c *reconnectingConn) Close() (err error) {
 
 	c.isClosed = true
 	if c.conn != nil && !c.conn.isClosed() {
-		err = c.conn.close()
+		err = c.conn.closeAs(why)
 	}
 
 	return err

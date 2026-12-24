@@ -112,7 +112,7 @@ func (p *Pool) newConn(ctx context.Context) (*transactableConn, error) {
 		},
 	}
 
-	if err := conn.reconnect(ctx, false); err != nil {
+	if err := conn.reconnect(ctx, false, dialGrow); err != nil {
 		return nil, err
 	}
 
@@ -239,8 +239,9 @@ func idleCapacity(concurrency uint) int {
 // Release puts a connection back in the pool.
 func (p *Pool) Release(conn *transactableConn, err error) error {
 	if isClientConnectionError(err) {
+		countReleaseError(err)
 		p.potentialConns <- struct{}{}
-		return conn.Close()
+		return conn.closeAs(ClosePoolError)
 	}
 
 	timeout := defaultIdleConnectionTimeout
@@ -257,7 +258,7 @@ func (p *Pool) Release(conn *transactableConn, err error) error {
 			// the idle list is full: trim this connection.
 			statPoolTrims.Add(1)
 			p.potentialConns <- struct{}{}
-			return conn.Close()
+			return conn.closeAs(ClosePoolTrim)
 		}
 	}
 
@@ -277,8 +278,9 @@ func (p *Pool) Release(conn *transactableConn, err error) error {
 				connChan <- conn
 			case <-time.After(timeout):
 				connChan <- nil
+				statIdleExpiries.Add(1)
 				p.potentialConns <- struct{}{}
-				if e := conn.Close(); e != nil {
+				if e := conn.closeAs(ClosePoolIdle); e != nil {
 					log.Println("error while closing idle connection:", e)
 				}
 			}
@@ -287,7 +289,7 @@ func (p *Pool) Release(conn *transactableConn, err error) error {
 		// the idle list is full: trim this connection.
 		statPoolTrims.Add(1)
 		p.potentialConns <- struct{}{}
-		return conn.Close()
+		return conn.closeAs(ClosePoolTrim)
 	}
 
 	return nil
@@ -359,7 +361,7 @@ func (p *Pool) Close() error {
 			go func(i int) {
 				conn := acquireIfNotTimedout()
 				if conn != nil {
-					errs[i] = conn.Close()
+					errs[i] = conn.closeAs(ClosePoolShutdown)
 				}
 				wg.Done()
 			}(i)

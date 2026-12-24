@@ -76,6 +76,15 @@ type autoClosingSocket struct {
 	conn     net.Conn
 	isClosed bool
 	mu       sync.Mutex
+
+	// established is set when the handshake is done. Only then is the
+	// socket's close counted in Stats().Closes: a dial that fails is a
+	// DialFailure, not a close.
+	established bool
+	// intent is the reason an owner gave before it started to close the
+	// connection (closingAs). It wins over the place that closes the
+	// socket on the way. CloseOther means no owner has spoken.
+	intent CloseReason
 }
 
 func (s *autoClosingSocket) Closed() bool {
@@ -85,20 +94,52 @@ func (s *autoClosingSocket) Closed() bool {
 }
 
 func (s *autoClosingSocket) Close() error {
+	return s.closeAs(CloseOther)
+}
+
+// closeAs closes the socket once. The first close of an established socket
+// is counted in Stats().Closes under why, or under the reason its owner
+// gave beforehand (closingAs).
+func (s *autoClosingSocket) closeAs(why CloseReason) error {
 	var err error
 	s.mu.Lock()
 	if !s.isClosed {
 		s.isClosed = true
 		err = s.conn.Close()
+		if s.established {
+			if s.intent != CloseOther {
+				why = s.intent
+			}
+			statCloses[why].Add(1)
+		}
 	}
 	s.mu.Unlock()
 	return wrapNetError(err)
 }
 
+// markEstablished starts the counting for a socket whose handshake is done.
+func (s *autoClosingSocket) markEstablished() {
+	s.mu.Lock()
+	if !s.isClosed && !s.established {
+		s.established = true
+		statConnects.Add(1)
+	}
+	s.mu.Unlock()
+}
+
+// closingAs records why the owner is about to close the connection.
+func (s *autoClosingSocket) closingAs(why CloseReason) {
+	s.mu.Lock()
+	if s.intent == CloseOther {
+		s.intent = why
+	}
+	s.mu.Unlock()
+}
+
 func (s *autoClosingSocket) Read(p []byte) (int, error) {
 	n, err := s.conn.Read(p)
 	if err != nil {
-		_ = s.Close()
+		_ = s.closeAs(readCloseReason(err))
 		err = wrapNetError(err)
 	}
 
@@ -108,7 +149,7 @@ func (s *autoClosingSocket) Read(p []byte) (int, error) {
 func (s *autoClosingSocket) Write(p []byte) (int, error) {
 	n, err := s.conn.Write(p)
 	if err != nil {
-		_ = s.Close()
+		_ = s.closeAs(CloseWriteError)
 		err = wrapNetError(err)
 	}
 
@@ -130,7 +171,7 @@ func (s *autoClosingSocket) WriteAll(p []byte) error {
 func (s *autoClosingSocket) SetDeadline(t time.Time) error {
 	err := s.conn.SetDeadline(t)
 	if err != nil {
-		_ = s.Close()
+		_ = s.closeAs(CloseDeadlineError)
 		err = wrapNetError(err)
 	}
 
