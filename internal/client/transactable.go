@@ -111,8 +111,8 @@ func (c *transactableConn) ScriptFlow(ctx context.Context, q *query) error {
 	return c.withRetries(ctx, q, c.reconnectingConn.ScriptFlow)
 }
 
-// abandonTx retires the connection when a commit or rollback did not get
-// a server answer: a gelerr.Error means the server answered and passes
+// abandonTx retires the connection when a start, commit or rollback did not
+// get a server answer: a gelerr.Error means the server answered and passes
 // through untouched; anything else means the statement was never sent (a
 // dead ctx) or its answer could not be read, so the transaction may still
 // be open on the server. Closing the socket makes the server roll it back
@@ -168,6 +168,15 @@ func (c *transactableConn) Tx(
 				cfg:            *cfg,
 			}
 			err = tx.start(ctx, optimisticRepeatableRead)
+			if interrupted(err) {
+				// The ctx ended after START TRANSACTION went out and before
+				// its answer came. The reply is drained like any abandoned
+				// one and the server starts the transaction all the same,
+				// so this connection must not go back to the pool: the next
+				// caller's statements would run in a transaction nobody
+				// commits, return no error and be gone.
+				return abandonTx(conn, err)
+			}
 			if err != nil {
 				goto Error
 			}
