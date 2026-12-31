@@ -384,14 +384,27 @@ func (c *protocolConnection) execute2pX(
 		switch Message(r.MsgType) {
 		case StateDataDescription:
 			if e := c.decodeStateDataDescription(r); e != nil {
-				err = wrapAll(err, e)
+				err = andErr(err, e)
 			}
 		case CommandDataDescription:
 			descs, e := c.decodeCommandDataDescriptionMsg2pX(r, q)
-			err = wrapAll(err, e)
-			cdcs, e = c.codecsFromDescriptors2pX(q, descs)
-			err = wrapAll(err, e)
+			if e == nil {
+				cdcs, e = c.codecsFromDescriptors2pX(q, descs)
+			}
+			if e != nil {
+				// no decoders for the rows that follow (answer.go)
+				cdcs = nil
+				r.DiscardMessage()
+				err = andErr(err, fmt.Errorf(
+					"the statement was sent and its answer cannot be "+
+						"read: %w", e))
+			}
 		case Data:
+			if cdcs == nil {
+				r.DiscardMessage()
+				continue
+			}
+
 			val, ok, e := decodeDataMsg(r, q, cdcs)
 			if e != nil {
 				if err == ErrZeroResults {
@@ -409,7 +422,7 @@ func (c *protocolConnection) execute2pX(
 			}
 		case CommandComplete:
 			if e := c.decodeCommandCompleteMsg2pX(q, r); e != nil {
-				err = wrapAll(err, e)
+				err = andErr(err, e)
 			}
 		case ReadyForCommand:
 			decodeReadyForCommandMsg(r)
@@ -429,8 +442,9 @@ func (c *protocolConnection) execute2pX(
 		}
 	}
 
-	if r.Err != nil {
-		return wrapAll(err, r.Err)
+	// an answer that is complete stands (answer.go)
+	if r.Err != nil && !ready {
+		return andErr(err, r.Err)
 	}
 	if !ready {
 		// ctx ended between messages before ReadyForCommand; the reply is

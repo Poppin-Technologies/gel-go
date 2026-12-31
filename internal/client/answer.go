@@ -83,3 +83,42 @@ func (q *query) keepHandedIn() {
 		q.out.Set(reflect.MakeSlice(q.out.Type(), 0, 0))
 	}
 }
+
+// A try can also end with no answer that can be read. Two rules keep that
+// from reading as an answer.
+//
+// "No row yet" is not an error beside a real one (andErr). A single value
+// starts at ErrZeroResults, and that stood in front of whatever went wrong
+// before the first row. A connection that dropped there read as "no row": a
+// NoDataError for a plain value, an optional value unset with no error at
+// all, and a read that was not asked again on a new connection.
+//
+// The other way round, an answer that is complete stands. A connection that
+// drops behind ReadyForCommand can reach the reading loop before it leaves
+// (the reader picks at random between "done" and what has arrived), and it
+// is the next statement's to find: "no row" in full is "no row", and a
+// write whose answer is known is not told to try again.
+//
+// A layout that cannot be read into the out value skips its rows (execute1pX,
+// execute2pX). The server describes an answer anew when the statement's
+// layout is not the one the client sent the ids of, as after a migration
+// under running code, and sends the rows all the same. When the out value
+// does not fit the new layout there are no decoders for them: the caller
+// gets that error, the answer is read to its end and the connection stays
+// in step. The error says that the statement was sent: the same text also
+// comes from the check before sending, and a write has run in this case.
+// The rows used to be decoded through the nil decoders, and that panic left
+// RunQuery with the connection's reader never handed back: the pool lost
+// the connection.
+
+// andErr adds e to what went wrong so far in a try.
+func andErr(err, e error) error {
+	switch {
+	case e == nil:
+		return err
+	case err == ErrZeroResults:
+		return e
+	default:
+		return wrapAll(err, e)
+	}
+}
