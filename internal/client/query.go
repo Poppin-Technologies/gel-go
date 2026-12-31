@@ -45,6 +45,12 @@ type query struct {
 	unsafeIsolationDangers []error
 	isInTx                 bool
 
+	// handedIn is the caller's single value as it was before the first try
+	// decoded into it, nilRows says the caller's slice was handed in nil
+	// (answer.go).
+	handedIn reflect.Value
+	nilRows  bool
+
 	// ctx is the caller's context for this run of the query; the read
 	// loops stop at a message boundary when it ends (drain.go).
 	ctx context.Context
@@ -154,6 +160,7 @@ func NewQuery(
 	} else {
 		q.out, err = introspect.ValueOfSlice(out)
 		if err == nil {
+			q.nilRows = q.out.IsNil()
 			q.out.SetLen(0)
 		}
 	}
@@ -225,6 +232,10 @@ func RunQuery(
 	}
 
 	err = c.granularFlow(ctx, q)
+	if err != nil {
+		// nothing a try read belongs to the caller (answer.go)
+		q.dropAnswer()
+	}
 
 	var edbErr gelerr.Error
 	if errors.As(err, &edbErr) &&
