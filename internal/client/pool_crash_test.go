@@ -17,7 +17,9 @@
 package gel
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
 	"runtime"
 	"sync/atomic"
@@ -26,6 +28,7 @@ import (
 	"unsafe"
 
 	"github.com/geldata/gel-go/gelcfg"
+	"github.com/geldata/gel-go/gelerr"
 	types "github.com/geldata/gel-go/geltypes"
 	"github.com/geldata/gel-go/internal/buff"
 	"github.com/geldata/gel-go/internal/codecs"
@@ -175,5 +178,116 @@ func TestCallThatNeverReturnsInATxBlockCostsNoConnection(t *testing.T) {
 			}
 			wantOnlyClose(t, &before, ClosePanic)
 		})
+	}
+}
+
+// lateCrashDecoder is crashingDecoder that waits for the rest of the answer
+// to arrive before it panics.
+type lateCrashDecoder struct{ arrived <-chan struct{} }
+
+func (lateCrashDecoder) DescriptorID() types.UUID { return codecs.BytesID }
+
+func (d lateCrashDecoder) Decode(*buff.Reader, unsafe.Pointer) error {
+	select {
+	case <-d.arrived:
+	case <-time.After(2 * time.Second):
+	}
+	panic(readingCrash)
+}
+
+// socketReaders counts the goroutines of the process that read a
+// connection's socket (soc.Read).
+func socketReaders() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Count(buf[:n], []byte("/internal/soc.Read("))
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// TestCrashInTheReadingCodeLeavesNoSocketReaderBehind: the client panics
+// on the first row while more of the answer waits to be read. The panic
+// takes the reader with it, so nobody takes what the socket still delivers:
+// the goroutine that reads the socket stayed parked on its full channel for
+// good, with the connection's read buffers, one more for every such crash.
+// Now what is left is read and dropped, and that goroutine leaves.
+func TestCrashInTheReadingCodeLeavesNoSocketReaderBehind(t *testing.T) {
+	// The server sends the answer in three writes and says when the last
+	// one was taken. The second is then in the reader's channel for sure:
+	// the socket's goroutine hands it over before it takes the third.
+	arrived := make(chan struct{})
+	p, _ := newPlayedPool(t, protocolVersion3p0,
+		func(server net.Conn) {
+			go func() {
+				buf := make([]byte, 64*1024)
+				if _, err := server.Read(buf); err != nil {
+					return
+				}
+				for _, m := range storedAnswer() {
+					if _, err := server.Write(m); err != nil {
+						return
+					}
+				}
+				close(arrived)
+			}()
+		},
+	)
+
+	before := socketReaders() // nothing is dialled yet
+	crash := func() (crash interface{}) {
+		defer func() { crash = recover() }()
+		var row []byte
+		decoder := lateCrashDecoder{arrived}
+		return poolQuery(t, p, "QuerySingle", &row, decoder)
+	}()
+	if crash != readingCrash {
+		t.Fatalf("the caller got %v, want the crash as it was: %q",
+			crash, readingCrash)
+	}
+
+	for wait := 0; socketReaders() > before; wait++ {
+		if wait == 200 {
+			t.Fatalf("%d goroutine(s) still read the socket of the "+
+				"connection that crashed", socketReaders()-before)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestTxBlockThatRecoversACrashOfItsStatementEndsAtOnce: a transaction
+// block recovers the panic of one of its statements and returns without an
+// error. The reader is gone with the panic. COMMIT used to wait for it
+// until the ctx ended, for good with a ctx that has no deadline. Now the
+// connection is closed where the statement crashed, and the transaction
+// ends at once with the connection's error.
+func TestTxBlockThatRecoversACrashOfItsStatementEndsAtOnce(t *testing.T) {
+	c, server := newPlayedConn(t, protocolVersion3p0)
+	play(server, [][]byte{completeMsg(), drainTestReady}, storedAnswer())
+
+	var row []byte
+	cfg := primePlayed(
+		t, c.cacheCollection, "QuerySingle", &row, 1, crashingDecoder{})
+	cfg.TxOptions = gelcfg.NewTxOptions()
+	block := func(ctx context.Context, tx types.Tx) (err error) {
+		defer func() {
+			if recover() == nil {
+				err = errors.New("the statement did not crash")
+			}
+		}()
+		return tx.QuerySingle(ctx, playedCmd, &row)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := c.Tx(ctx, block, nil, cfg)
+
+	var gelErr gelerr.Error
+	if ctx.Err() != nil || !errors.As(err, &gelErr) ||
+		!gelErr.Category(gelerr.ClientConnectionError) {
+		t.Fatalf("got %v (its ctx: %v), want the connection's error "+
+			"before the ctx ends", err, ctx.Err())
 	}
 }

@@ -329,15 +329,16 @@ func (p *Pool) With(
 	return FirstError(err, p.Release(conn, err))
 }
 
-// abandon empties the slot of a connection whose call never returned and
-// closes its socket. Nobody knows where such a connection stands: in the
+// abandon closes the socket of a connection whose call never returned and
+// empties its slot. Nobody knows where such a connection stands: in the
 // middle of an answer, or inside a transaction that nobody will end, which
-// the server rolls back when the socket closes. The close is the socket's
-// alone, with no Terminate: the reader may be gone with the call, and a
-// graceful close would wait for it (closeAcquireTimeout).
+// the server rolls back when the socket closes. So the socket closes first,
+// whatever becomes of the slot. The close is the socket's alone, with no
+// Terminate: the reader may be gone with the call, and a graceful close
+// would wait for it (closeAcquireTimeout).
 func (p *Pool) abandon(conn *transactableConn) {
-	p.potentialConns <- struct{}{}
 	_ = conn.conn.soc.closeAs(ClosePanic)
+	p.potentialConns <- struct{}{}
 }
 
 // Warm opens connections until the pool holds its concurrency, so a rise in

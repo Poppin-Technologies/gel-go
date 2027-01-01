@@ -197,6 +197,34 @@ func (c *protocolConnection) releaseReader(r *buff.Reader) error {
 	return nil
 }
 
+// execFlow sends the statement and reads its answer. A panic in the reading
+// code takes the reader with it: nobody hands it back, and the goroutine
+// that reads the socket stays parked on its full channel with the
+// connection's read buffers, which an answer longer than one read fills.
+// So a call that never returns closes the socket here, and what the socket
+// still delivers is read and dropped until that goroutine leaves. A caller
+// that recovers the panic, as a Tx block can, finds the connection closed
+// at its next statement and does not wait for a reader that never comes.
+func (c *protocolConnection) execFlow(r *buff.Reader, q *query) error {
+	returned := false
+	defer func() {
+		if !returned {
+			_ = c.soc.closeAs(ClosePanic)
+			go r.Abandon()
+		}
+	}()
+
+	var err error
+	if c.protocolVersion.GTE(protocolVersion2p0) {
+		err = c.execGranularFlow2pX(r, q)
+	} else {
+		err = c.execGranularFlow1pX(r, q)
+	}
+	returned = true
+
+	return err
+}
+
 // endAnswer hands the reader back behind an answer that was read to its end
 // and returns what the answer said. Whether the reader could be handed back
 // is not part of the answer. The connection can be gone right behind
@@ -285,12 +313,7 @@ func (c *protocolConnection) ScriptFlow(ctx context.Context, q *query) error {
 	}
 	q.ctx = ctx
 
-	switch {
-	case c.protocolVersion.GTE(protocolVersion2p0):
-		err = c.execGranularFlow2pX(r, q)
-	default:
-		err = c.execGranularFlow1pX(r, q)
-	}
+	err = c.execFlow(r, q)
 
 	if interrupted(err) {
 		if c.isClosed() {
@@ -332,12 +355,7 @@ func (c *protocolConnection) granularFlow(
 	}
 	q.ctx = ctx
 
-	switch {
-	case c.protocolVersion.GTE(protocolVersion2p0):
-		err = c.execGranularFlow2pX(r, q)
-	default:
-		err = c.execGranularFlow1pX(r, q)
-	}
+	err = c.execFlow(r, q)
 
 	if interrupted(err) {
 		if c.isClosed() {
