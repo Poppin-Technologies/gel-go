@@ -197,6 +197,26 @@ func (c *protocolConnection) releaseReader(r *buff.Reader) error {
 	return nil
 }
 
+// endAnswer hands the reader back behind an answer that was read to its end
+// and returns what the answer said. Whether the reader could be handed back
+// is not part of the answer. The connection can be gone right behind
+// ReadyForCommand (a restart or a failover of the database), and the
+// hand-back then answers a connection error. That error used to stand in
+// front of an answer without one: a write the database had stored was
+// called failed, and a commit not committed. Now the answer stands
+// (answer.go). The dead connection goes back to the pool like one that
+// died at rest: its next statement finds it closed and dials anew
+// (ensureConnection), and the next statement of a transaction gets the
+// connection's error.
+func (c *protocolConnection) endAnswer(r *buff.Reader, err error) error {
+	if e := c.releaseReader(r); e != nil {
+		// no loop reads this connection now: it never stays open
+		_ = c.soc.closeAs(CloseOther)
+	}
+
+	return err
+}
+
 // Close the db connection
 func (c *protocolConnection) close() error {
 	return c.closeAs(CloseOther)
@@ -281,7 +301,7 @@ func (c *protocolConnection) ScriptFlow(ctx context.Context, q *query) error {
 		return err
 	}
 
-	return FirstError(err, c.releaseReader(r))
+	return c.endAnswer(r, err)
 }
 
 func (c *protocolConnection) granularFlow(
@@ -328,5 +348,5 @@ func (c *protocolConnection) granularFlow(
 		return err
 	}
 
-	return FirstError(err, c.releaseReader(r))
+	return c.endAnswer(r, err)
 }

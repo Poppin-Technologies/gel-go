@@ -99,6 +99,12 @@ func (q *query) keepHandedIn() {
 // is the next statement's to find: "no row" in full is "no row", and a
 // write whose answer is known is not told to try again.
 //
+// The same holds one step later, where the flow hands the reader back
+// behind the answer (endAnswer in edgedb.go): a connection found dead there
+// is the next statement's to find, and a write the database stored is never
+// called failed. An answer cut before ReadyForCommand did not arrive whole
+// and stays the connection's error.
+//
 // A layout that cannot be read into the out value skips its rows (execute1pX,
 // execute2pX). The server describes an answer anew when the statement's
 // layout is not the one the client sent the ids of, as after a migration

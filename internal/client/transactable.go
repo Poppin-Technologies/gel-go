@@ -182,6 +182,14 @@ func (c *transactableConn) Tx(
 			}
 
 			err = action(ctx, tx)
+			if err == nil && conn.isClosed() {
+				// The socket dropped behind the block's last answer, which
+				// stood (endAnswer). The server dropped the transaction
+				// with it and COMMIT was never sent: the block runs again,
+				// as for a connection error inside it.
+				err = gelerrint.NewClientConnectionClosedError("", nil)
+				goto Error
+			}
 			if err == nil {
 				err = abandonTx(conn, tx.commit(ctx))
 				if errors.As(err, &edbErr) &&
