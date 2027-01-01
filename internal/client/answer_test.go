@@ -141,6 +141,24 @@ func runPlayed(
 	attempts int,
 ) error {
 	t.Helper()
+	cfg := primePlayed(t, c.cacheCollection, method, out, attempts, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return RunQuery(ctx, c, method, playedCmd, out, nil, nil, cfg, false)
+}
+
+// primePlayed makes the caches know playedCmd (see runPlayed) and returns
+// the config to run it with. A decoder that is not nil reads the rows.
+func primePlayed(
+	t *testing.T,
+	caches cacheCollection,
+	method string,
+	out interface{},
+	attempts int,
+	decoder codecs.Decoder,
+) *QueryConfig {
+	t.Helper()
 	rule := gelcfg.NewRetryRule().
 		WithAttempts(attempts).
 		WithBackoff(func(int) time.Duration { return time.Millisecond })
@@ -151,30 +169,30 @@ func runPlayed(
 	// the probe gets an out of its own: NewQuery empties a slice
 	probeOut := reflect.New(reflect.TypeOf(out).Elem()).Interface()
 	probe, err := NewQuery(
-		method, playedCmd, nil, c.Capabilities1pX(), nil, probeOut, true,
+		method, playedCmd, nil, userCapabilities, nil, probeOut, true,
 		cfg, false,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoder codecs.Decoder = &codecs.StrCodec{ID: codecs.StrID}
-	if _, ok := out.(*[]byte); ok {
-		decoder = &codecs.BytesCodec{ID: codecs.BytesID}
+	if decoder == nil {
+		decoder = &codecs.StrCodec{ID: codecs.StrID}
+		if _, ok := out.(*[]byte); ok {
+			decoder = &codecs.BytesCodec{ID: codecs.BytesID}
+		}
 	}
 	key := makeKey(probe)
-	c.typeIDCache.Put(
+	caches.typeIDCache.Put(
 		key, idPair{in: descriptor.IDZero, out: decoder.DescriptorID()},
 	)
-	c.inCodecCache.Put(descriptor.IDZero, codecs.NoOpEncoder)
-	c.outCodecCache.Put(
+	caches.inCodecCache.Put(descriptor.IDZero, codecs.NoOpEncoder)
+	caches.outCodecCache.Put(
 		codecKey{ID: decoder.DescriptorID(), Type: probe.outType},
 		decoder,
 	)
-	c.capabilitiesCache.Put(key, capabilitiesModifications)
+	caches.capabilitiesCache.Put(key, capabilitiesModifications)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return RunQuery(ctx, c, method, playedCmd, out, nil, nil, cfg, false)
+	return cfg
 }
 
 // TestRetriedStatementHandsBackItsLastTryOnly: the server answers a row,

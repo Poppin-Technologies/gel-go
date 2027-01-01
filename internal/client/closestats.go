@@ -78,6 +78,10 @@ const (
 	ClosePoolTrim
 	// ClosePoolShutdown is Pool.Close.
 	ClosePoolShutdown
+	// ClosePanic is Pool.With closing the connection of a call that never
+	// returned: a panic in the client's reading code or in the caller's Tx
+	// block, or a runtime.Goexit there.
+	ClosePanic
 
 	// NumCloseReasons is the length of ConnectionStats.Closes.
 	NumCloseReasons
@@ -99,6 +103,7 @@ var closeReasonNames = [NumCloseReasons]string{
 	ClosePoolIdle:      "pool_idle",
 	ClosePoolTrim:      "pool_trim",
 	ClosePoolShutdown:  "pool_shutdown",
+	ClosePanic:         "panic",
 }
 
 // String is the reason's name in a metrics line.

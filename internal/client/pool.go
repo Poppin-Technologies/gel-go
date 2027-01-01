@@ -295,6 +295,51 @@ func (p *Pool) Release(conn *transactableConn, err error) error {
 	return nil
 }
 
+// PoolConn is a connection the pool lends to one call (With).
+type PoolConn = transactableConn
+
+// With runs call on a connection of the pool and gives the connection back
+// however call ends. Every entry point of the client borrows through it.
+//
+// A call that returns gives its connection back as before (Release). A call
+// that never returns used to skip the give-back, which stood on the entry
+// point's last line: a panic in the client's reading code or in the caller's
+// Tx block, or a runtime.Goexit there, cost the pool a slot until the
+// process restarted, and a pool of four answered nobody after four of them.
+// Now the slot comes back in a defer (abandon). The panic is not recovered:
+// it goes on to the caller as it was.
+func (p *Pool) With(
+	ctx context.Context,
+	call func(*PoolConn) error,
+) error {
+	conn, err := p.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+
+	returned := false
+	defer func() {
+		if !returned {
+			p.abandon(conn)
+		}
+	}()
+
+	err = call(conn)
+	returned = true
+	return FirstError(err, p.Release(conn, err))
+}
+
+// abandon empties the slot of a connection whose call never returned and
+// closes its socket. Nobody knows where such a connection stands: in the
+// middle of an answer, or inside a transaction that nobody will end, which
+// the server rolls back when the socket closes. The close is the socket's
+// alone, with no Terminate: the reader may be gone with the call, and a
+// graceful close would wait for it (closeAcquireTimeout).
+func (p *Pool) abandon(conn *transactableConn) {
+	p.potentialConns <- struct{}{}
+	_ = conn.conn.soc.closeAs(ClosePanic)
+}
+
 // Warm opens connections until the pool holds its concurrency, so a rise in
 // load never has to dial into a busy server: a pool that boots with one
 // connection per shard and grows on demand spends the first seconds of

@@ -37,6 +37,10 @@ type reconnectingConn struct {
 	isClosed bool
 }
 
+// connect dials one connection. It is a variable so that a test can hand a
+// pool connections whose other end it plays (played_pool_test.go).
+var connect = connectWithTimeout
+
 // reconnect establishes a new connection with the server retrying the
 // connection on failure. Calling reconnect() on a closed connection is an
 // error. why says who asked, for the split of Dials in Stats().
@@ -62,7 +66,7 @@ func (c *reconnectingConn) reconnect(
 		}
 		statDials.Add(1)
 		statDialsBy[why].Add(1)
-		conn, err := connectWithTimeout(ctx, c.Cfg, c.cacheCollection)
+		conn, err := connect(ctx, c.Cfg, c.cacheCollection)
 		c.dial.release(err)
 		if err == nil {
 			c.conn = conn
