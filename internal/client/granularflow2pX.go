@@ -380,7 +380,9 @@ func (c *protocolConnection) execute2pX(
 	defer stopDone()
 	ready := false
 
-	for r.Next(done.Chan) {
+	// The answer ends at ReadyForCommand. What the server sends behind it
+	// belongs to no statement (answer.go).
+	for !ready && r.Next(done.Chan) {
 		switch Message(r.MsgType) {
 		case StateDataDescription:
 			if e := c.decodeStateDataDescription(r); e != nil {

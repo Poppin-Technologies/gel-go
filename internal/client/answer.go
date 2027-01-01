@@ -105,6 +105,11 @@ func (q *query) keepHandedIn() {
 // called failed. An answer cut before ReadyForCommand did not arrive whole
 // and stays the connection's error.
 //
+// And the answer ends at ReadyForCommand. A server that shuts down can say
+// so behind it, an ErrorResponse before it hangs up. That message belongs to
+// no statement: the reading loops stop at ReadyForCommand and leave it to
+// the loop that reads a connection at rest (releaseReader).
+//
 // A layout that cannot be read into the out value skips its rows (execute1pX,
 // execute2pX). The server describes an answer anew when the statement's
 // layout is not the one the client sent the ids of, as after a migration

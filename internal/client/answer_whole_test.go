@@ -17,7 +17,9 @@
 package gel
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"testing"
@@ -314,5 +316,57 @@ func TestTxBlockRunsAgainWhenItsConnectionDroppedBehindItsLastAnswer(
 		t.Fatalf("got %v after %d runs of the block and the value %q, "+
 			"want the transaction committed on its second run",
 			err, runs, value)
+	}
+}
+
+// goodbyeMsg is an ErrorResponse a server sends on its own before it closes
+// a connection: AvailabilityError, "the server is going away".
+func goodbyeMsg() []byte {
+	msg := "the server is going away"
+	b := []byte{0x78} // severity: error
+	b = binary.BigEndian.AppendUint32(b, 0x08_00_00_00)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(msg)))
+	b = append(b, msg...)
+	return frame(ErrorResponse, append(b, 0, 0)) // no attributes
+}
+
+// TestErrorMessageBehindACompleteAnswerIsNotTheStatements: the server ends
+// the answer with ReadyForCommand, then says why it hangs up and does so, as
+// a database that shuts down can. That message belongs to no statement: the
+// answer stands and the write is stored.
+//
+// The reading loops went on behind ReadyForCommand. A message in the same
+// read was always taken for the statement's own, one in the next read
+// whenever the reader picked it over "done": the stored write came back as
+// that error.
+func TestErrorMessageBehindACompleteAnswerIsNotTheStatements(t *testing.T) {
+	stored := bytes.Join(storedAnswer(), nil)
+	behind := []struct {
+		name   string
+		answer [][]byte
+	}{
+		{"in the same read", [][]byte{
+			append(append([]byte{}, stored...), goodbyeMsg()...),
+		}},
+		{"in the next read", [][]byte{stored, goodbyeMsg()}},
+	}
+
+	for _, p := range playedVersions {
+		for _, b := range behind {
+			t.Run(p.name+" "+b.name, func(t *testing.T) {
+				for round := 1; round <= 100; round++ {
+					c, server := newPlayedConn(t, p.version)
+					answerThenHangUp(server, b.answer...)
+
+					value := "handed in"
+					err := runPlayed(t, c, "QuerySingle", &value, 3)
+					if err != nil || value != "stored" {
+						t.Fatalf("round %d: got %v and the value %q, "+
+							"want the stored row and no error",
+							round, err, value)
+					}
+				}
+			})
+		}
 	}
 }
