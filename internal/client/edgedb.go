@@ -69,8 +69,25 @@ func connectWithTimeout(
 		return nil, err
 	}
 
+	return handshake(ctx, socket, cfg, caches)
+}
+
+// handshake makes a connection of a socket that was just opened. A panic in
+// the code that reads the handshake used to leave that socket open: the
+// connection did not exist yet, so nothing owned the socket, and it stayed
+// open until its deadline, for good when the ctx had none, with the
+// goroutine that reads it and its buffers. A handshake that never returns
+// now closes the socket, and what the socket still delivers is read and
+// dropped until that goroutine leaves, as execFlow does for a statement.
+// The panic is not recovered.
+func handshake(
+	ctx context.Context,
+	socket *autoClosingSocket,
+	cfg *connConfig,
+	caches cacheCollection,
+) (*protocolConnection, error) {
 	deadline, _ := ctx.Deadline()
-	err = socket.SetDeadline(deadline)
+	err := socket.SetDeadline(deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +103,16 @@ func connectWithTimeout(
 	go soc.Read(socket, soc.NewMemPool(4, 256*1024), toBeDeserialized)
 	r := buff.NewReader(toBeDeserialized)
 
+	returned := false
+	defer func() {
+		if !returned {
+			_ = socket.Close()
+			go r.Abandon()
+		}
+	}()
+
 	err = conn.connect(r, cfg)
+	returned = true
 	if err != nil {
 		return nil, err
 	}
