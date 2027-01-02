@@ -137,6 +137,15 @@ func (g *dialGate) release(err error) {
 	}
 }
 
+// abandon frees the dial slot of a dial that never returned (a panic while
+// the handshake was read). Such a dial tells nothing about the server, so
+// the backoff is left as it is.
+func (g *dialGate) abandon() {
+	if g != nil && g.slots != nil {
+		<-g.slots
+	}
+}
+
 // isDialPressure reports whether a dial failed the way a server under
 // pressure fails: it did not answer in time, or refused. A ctx the caller
 // cancelled is not pressure.

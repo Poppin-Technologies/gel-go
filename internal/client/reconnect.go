@@ -66,8 +66,7 @@ func (c *reconnectingConn) reconnect(
 		}
 		statDials.Add(1)
 		statDialsBy[why].Add(1)
-		conn, err := connect(ctx, c.Cfg, c.cacheCollection)
-		c.dial.release(err)
+		conn, err := c.dialInSlot(ctx)
 		if err == nil {
 			c.conn = conn
 			return nil
@@ -85,6 +84,31 @@ func (c *reconnectingConn) reconnect(
 
 		time.Sleep(time.Duration(10+rnd.Intn(200)) * time.Millisecond)
 	}
+}
+
+// dialInSlot dials once, in the slot of the dial gate its caller took, and
+// gives the slot back however the dial ends. A dial that never returns, a
+// panic in the code that reads the handshake, used to keep its slot: after
+// DialConcurrency of them the pool opened no connection any more. Such a
+// dial tells nothing about the server, so the backoff stays as it is
+// (abandon), and it gave no connection, so Stats counts it as a failed
+// dial. The panic is not recovered.
+func (c *reconnectingConn) dialInSlot(
+	ctx context.Context,
+) (*protocolConnection, error) {
+	returned := false
+	defer func() {
+		if !returned {
+			statDialFailures.Add(1)
+			c.dial.abandon()
+		}
+	}()
+
+	conn, err := connect(ctx, c.Cfg, c.cacheCollection)
+	returned = true
+	c.dial.release(err)
+
+	return conn, err
 }
 
 // ensureConnection reconnects to the server if not connected.

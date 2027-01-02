@@ -130,35 +130,9 @@ func (p *Pool) Acquire(
 		return nil, gelerrint.NewInterfaceError("client closed", nil)
 	}
 
-	p.potentialConnsMutext.Lock()
-	if p.potentialConns == nil {
-		conn, err := p.newConn(ctx)
-		if err != nil {
-			p.potentialConnsMutext.Unlock()
-			return nil, err
-		}
-
-		if p.Concurrency == 0 {
-			// The user did not set Concurrency in provided Options.
-			// See if the server sends a suggested max size.
-			suggested, ok := conn.Cfg.ServerSettings.
-				GetOk("suggested_pool_concurrency")
-			if ok {
-				p.Concurrency = suggested.(int)
-			} else {
-				p.Concurrency = DefaultConcurrency
-			}
-		}
-
-		p.potentialConns = make(chan struct{}, p.Concurrency)
-		for i := 0; i < p.Concurrency-1; i++ {
-			p.potentialConns <- struct{}{}
-		}
-
-		p.potentialConnsMutext.Unlock()
-		return conn, nil
+	if conn, first, err := p.firstConn(ctx); first {
+		return conn, err
 	}
-	p.potentialConnsMutext.Unlock()
 
 	// force do nothing if context is expired
 	select {
@@ -206,16 +180,73 @@ func (p *Pool) Acquire(
 			}
 			continue
 		case <-p.potentialConns:
-			conn, err := p.newConn(ctx)
-			if err != nil {
-				p.potentialConns <- struct{}{}
-				return nil, err
-			}
-			return conn, nil
+			return p.dialForSeat(ctx)
 		case <-ctx.Done():
 			return nil, fmt.Errorf("gel: %w", ctx.Err())
 		}
 	}
+}
+
+// firstConn dials the pool's first connection and sizes the pool by what
+// the server said on it. first is false when the pool has its size already:
+// the caller then takes a connection the usual way. The lock is given back
+// in a defer. It used to be given back on each line that returns, so a dial
+// that never returns, a panic in the code that reads the handshake, left it
+// held: every later Acquire waited on it for good, deaf to its ctx, and so
+// did Close.
+func (p *Pool) firstConn(
+	ctx context.Context,
+) (conn *transactableConn, first bool, err error) {
+	p.potentialConnsMutext.Lock()
+	defer p.potentialConnsMutext.Unlock()
+
+	if p.potentialConns != nil {
+		return nil, false, nil
+	}
+
+	conn, err = p.newConn(ctx)
+	if err != nil {
+		return nil, true, err
+	}
+
+	if p.Concurrency == 0 {
+		// The user did not set Concurrency in provided Options.
+		// See if the server sends a suggested max size.
+		suggested, ok := conn.Cfg.ServerSettings.
+			GetOk("suggested_pool_concurrency")
+		if ok {
+			p.Concurrency = suggested.(int)
+		} else {
+			p.Concurrency = DefaultConcurrency
+		}
+	}
+
+	p.potentialConns = make(chan struct{}, p.Concurrency)
+	for i := 0; i < p.Concurrency-1; i++ {
+		p.potentialConns <- struct{}{}
+	}
+
+	return conn, true, nil
+}
+
+// dialForSeat dials a connection for the seat its caller took out of
+// potentialConns and puts the seat back when the dial gives no connection.
+// A dial that failed gave its seat back before. A dial that never returned,
+// a panic in the code that reads the handshake, took the seat with it until
+// the process restarted: a pool of four lent three at once from then on.
+// The panic is not recovered.
+func (p *Pool) dialForSeat(ctx context.Context) (*transactableConn, error) {
+	seated := false
+	defer func() {
+		if !seated {
+			p.potentialConns <- struct{}{}
+		}
+	}()
+
+	conn, err := p.newConn(ctx)
+	seated = err == nil
+
+	return conn, err
 }
 
 // idleCapacity is how many released connections a pool keeps idle. Upstream
@@ -347,8 +378,22 @@ func (p *Pool) abandon(conn *transactableConn) {
 // every storm dialling (2026-10-31, and the 2026-11-02 staging replay: ~500
 // dials a minute per task, almost all timing out). Best effort: the first
 // error stops it and is returned with the count opened so far.
+//
+// What Warm holds goes back to the pool in a defer. A dial that never
+// returns, a panic in the code that reads the handshake, used to leave every
+// connection Warm had taken so far in its hand, open and lent until the
+// process restarted: a caller that recovers the panic, as a loop that warms
+// a pool at rest does, lost the whole pool to one such dial.
 func (p *Pool) Warm(ctx context.Context) (opened int, err error) {
 	var held []*transactableConn
+	defer func() {
+		for _, c := range held {
+			if e := p.Release(c, nil); e != nil && err == nil {
+				err = e
+			}
+		}
+	}()
+
 	for {
 		conn, e := p.Acquire(ctx)
 		if e != nil {
@@ -360,11 +405,7 @@ func (p *Pool) Warm(ctx context.Context) (opened int, err error) {
 			break
 		}
 	}
-	for _, c := range held {
-		if e := p.Release(c, nil); e != nil && err == nil {
-			err = e
-		}
-	}
+
 	return len(held), err
 }
 
