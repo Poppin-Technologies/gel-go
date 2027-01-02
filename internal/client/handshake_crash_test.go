@@ -20,9 +20,33 @@ import (
 	"context"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// closeAfterThreeReads is a socket whose Close waits until its third Read
+// has returned. The goroutine that reads a connection's socket hands each
+// read on through a channel of two, so by then two reads wait there with
+// nobody to take them, and whatever it hands on next parks it.
+type closeAfterThreeReads struct {
+	net.Conn
+	reads atomic.Int32
+	third chan struct{}
+}
+
+func (c *closeAfterThreeReads) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.reads.Add(1) == 3 {
+		close(c.third)
+	}
+	return n, err
+}
+
+func (c *closeAfterThreeReads) Close() error {
+	<-c.third
+	return c.Conn.Close()
+}
 
 // TestCrashWhileTheHandshakeIsReadClosesTheSocket: the server's first
 // message of the handshake is cut short, and the client's code panics as
@@ -30,9 +54,12 @@ import (
 // before and no connection owned it yet, so it stayed open behind the
 // panic, for good when the dial's ctx has no deadline, and the goroutine
 // that reads it stayed with its buffers. Now the socket is closed where
-// the handshake crashed and that goroutine leaves. Behind the cut message
-// the server sends more than the reader's channel holds: what would keep
-// that goroutine parked on a socket that is closed.
+// the handshake crashed and that goroutine leaves.
+//
+// Behind the cut message the server sends more than the reader's channel
+// holds, and the socket closes only once that much has been read: closing
+// alone then leaves the goroutine parked on its full channel, so the test
+// fails in every run unless what is left is also read and dropped.
 func TestCrashWhileTheHandshakeIsReadClosesTheSocket(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() {
@@ -65,14 +92,14 @@ func TestCrashWhileTheHandshakeIsReadClosesTheSocket(t *testing.T) {
 	}()
 
 	before := socketReaders()
+	socket := &autoClosingSocket{conn: &closeAfterThreeReads{
+		Conn:  client,
+		third: make(chan struct{}),
+	}}
 	crash := func() (crash interface{}) {
 		defer func() { crash = recover() }()
 		_, err := handshake(
-			context.Background(),
-			&autoClosingSocket{conn: client},
-			&connConfig{},
-			cacheCollection{},
-		)
+			context.Background(), socket, &connConfig{}, cacheCollection{})
 		return err
 	}()
 	if _, ok := crash.(runtime.Error); !ok {

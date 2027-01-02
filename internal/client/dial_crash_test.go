@@ -19,6 +19,7 @@ package gel
 import (
 	"context"
 	"net"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -38,10 +39,10 @@ import (
 // dialCrash is what a crashed dial panics with.
 const dialCrash = "crash while the handshake is read"
 
-// crashDials makes the dials with these numbers panic, the first dial
-// after it being 1. Every other dial goes on to the played pool, whose
-// cleanup puts the real dial back.
-func crashDials(numbers ...int32) {
+// endDials makes the dials with these numbers end in end, which never
+// returns, the first dial after it being 1. Every other dial goes on to the
+// played pool, whose cleanup puts the real dial back.
+func endDials(end func(), numbers ...int32) {
 	played := connect
 	var n atomic.Int32
 	connect = func(
@@ -50,10 +51,15 @@ func crashDials(numbers ...int32) {
 		caches cacheCollection,
 	) (*protocolConnection, error) {
 		if slices.Contains(numbers, n.Add(1)) {
-			panic(dialCrash)
+			end()
 		}
 		return played(ctx, cfg, caches)
 	}
+}
+
+// crashDials makes the dials with these numbers panic.
+func crashDials(numbers ...int32) {
+	endDials(func() { panic(dialCrash) }, numbers...)
 }
 
 // live is a played server that answers its first statement with one row.
@@ -163,7 +169,8 @@ func TestCrashInADialForOneMoreConnectionCostsNoSeat(t *testing.T) {
 // no connection any more. The gate here has ONE slot. The dial that
 // crashes is the one a statement makes in place of a connection that died
 // in the pool, so its seat comes back through With and only the slot is at
-// stake. A dial that gave no connection is a failed dial in Stats.
+// stake. A dial that gave no connection is a failed dial in Stats, and it
+// says nothing about the server: the gate's backoff stays as it was.
 func TestCrashInADialGivesItsDialSlotBack(t *testing.T) {
 	p, line := newPlayedPool(t, protocolVersion3p0,
 		func(server net.Conn) {
@@ -171,12 +178,17 @@ func TestCrashInADialGivesItsDialSlotBack(t *testing.T) {
 		},
 		live,
 	)
-	p.dial = newDialGate(1, 0)
+	p.dial = newDialGate(1, time.Second)
 	crashDials(2)
 
 	wantNextStatementAnswered(t, p)
 	// the next statement meets a connection the client has seen die
 	waitClosed(t, line(0))
+	// the gate stands in a backoff whose window has passed
+	backoff, notBefore := 400*time.Millisecond, time.Now().Add(-time.Minute)
+	p.dial.mu.Lock()
+	p.dial.backoff, p.dial.notBefore = backoff, notBefore
+	p.dial.mu.Unlock()
 	before := Stats()
 	wantDialCrash(t, func() {
 		var value string
@@ -186,6 +198,14 @@ func TestCrashInADialGivesItsDialSlotBack(t *testing.T) {
 	if taken := len(p.dial.slots); taken != 0 {
 		t.Fatalf("%d slot(s) of the dial gate are taken and no dial "+
 			"runs: the dial that crashed kept its slot", taken)
+	}
+	p.dial.mu.Lock()
+	gotBackoff, gotNotBefore := p.dial.backoff, p.dial.notBefore
+	p.dial.mu.Unlock()
+	if gotBackoff != backoff || !gotNotBefore.Equal(notBefore) {
+		t.Fatalf("the gate's backoff went from %v to %v (its window "+
+			"moved: %v): a dial that crashed says nothing about the "+
+			"server", backoff, gotBackoff, !gotNotBefore.Equal(notBefore))
 	}
 	if failed := Stats().DialFailures - before.DialFailures; failed != 1 {
 		t.Fatalf("%d failed dial(s) counted, want 1: the dial that "+
@@ -210,5 +230,40 @@ func TestCrashInADialOfWarmCostsNoConnection(t *testing.T) {
 	// Three connections are open and a dial past the four played ones
 	// fails, so all four are lent only when Warm gave its three back.
 	wantEverySeat(t, p, 4)
+	wantNextStatementAnswered(t, p)
+}
+
+// TestGoexitInADialGivesBackWhatItHeld: a dial can also end without a
+// panic and without returning. runtime.Goexit ends its goroutine and runs
+// the deferred calls, as a panic does, so the seat and the slot of the dial
+// gate come back the same way. The gate has ONE slot: the borrow that
+// follows needs both.
+func TestGoexitInADialGivesBackWhatItHeld(t *testing.T) {
+	p, _ := newPlayedPool(t, protocolVersion3p0, live, live)
+	seats(p, 2)
+	p.dial = newDialGate(1, 0)
+	endDials(runtime.Goexit, 2)
+
+	ctx := context.Background()
+	lent, err := p.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the dial gets a goroutine of its own: a Goexit ends it
+	returned, ended := false, make(chan struct{})
+	go func() {
+		defer close(ended)
+		_, _ = p.Acquire(ctx)
+		returned = true
+	}()
+	<-ended
+	if returned {
+		t.Fatal("the borrow returned, want its dial to end the goroutine")
+	}
+	if err = p.Release(lent, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	wantEverySeat(t, p, 2)
 	wantNextStatementAnswered(t, p)
 }
